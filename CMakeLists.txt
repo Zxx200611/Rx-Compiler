@@ -19,7 +19,7 @@ target_compile_features(rx_antlr4 PUBLIC cxx_std_17)
 target_include_directories(rx_antlr4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/generated")
 target_link_libraries(rx_antlr4 PUBLIC antlr4_static)
 
-add_library(rx_frontend src/AstBuild.cpp src/Semantic.cpp)
+add_library(rx_frontend src/AstBuild.cpp src/Semantic.cpp src/IR.cpp)
 target_include_directories(rx_frontend PUBLIC include)
 target_link_libraries(rx_frontend PUBLIC rx_antlr4)
 target_compile_options(rx_frontend PRIVATE -Wall -Wextra -Wpedantic)

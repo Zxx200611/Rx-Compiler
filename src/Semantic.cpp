@@ -8,10 +8,9 @@
 namespace rxast {
 namespace {
 
-enum class Kind { Unit, Never, I32, U32, Isize, Usize, Bool, Struct, Ref, Array, Box, Vec };
-struct Type;
-using Ty = std::shared_ptr<const Type>;
-struct Type { Kind kind; std::string name; Ty element; bool mut = false; std::uint64_t length = 0; };
+using Kind = TypeKind;
+using Type = ResolvedType;
+using Ty = ResolvedTy;
 Ty make(Kind k, Ty e = {}, bool m = false, std::uint64_t n = 0, std::string name = {}) {
     return std::make_shared<Type>(Type{k, std::move(name), std::move(e), m, n});
 }
@@ -57,15 +56,19 @@ struct Value {
     // Shared access and immutable Vec indexing restrict subsequent projections,
     // even when the projected value contains a mutable reference.
     bool restricted = false;
+    // Divergence is separate from type: an unreachable tail can give a
+    // diverging block an ordinary result type.
+    bool diverges = false;
 };
 struct Failure : std::runtime_error { SourceSpan span; Failure(SourceSpan s, std::string m) : std::runtime_error(std::move(m)), span(s) {} };
 struct Function { const FunctionDecl* decl = nullptr; std::string owner; std::vector<Ty> params; Ty result; Ty receiver; };
 struct Constant { const ConstDecl* decl; std::string owner; Ty type; std::uint64_t value = 0; int state = 0; };
 struct Structure { const StructDecl* decl; std::map<std::string, Ty> fields; std::set<DeriveTrait> derives; };
-struct Loop { bool isWhile; Ty expected; Ty result; };
+struct Loop { bool isWhile; Ty expected; Ty result; bool hasBreak = false; bool allBreakOperandsDiverge = true; };
 
 class Checker {
     const Program& program;
+    SemanticInfo& info;
     std::map<std::string, Structure> structs;
     std::map<std::string, Function> functions;
     std::map<std::string, Constant> constants;
@@ -75,6 +78,7 @@ class Checker {
     Ty returnType;
     Ty unit = make(Kind::Unit), never = make(Kind::Never), boolean = make(Kind::Bool), usize = make(Kind::Usize);
 
+    // 辅助函数
     [[noreturn]] void fail(SourceSpan s, std::string message) { throw Failure(s, std::move(message)); }
     void require(bool ok, SourceSpan s, const std::string& m) { if (!ok) fail(s, m); }
     void match(Ty from, Ty to, SourceSpan s) {
@@ -86,7 +90,8 @@ class Checker {
         }
         return nullptr;
     }
-    std::string key(const std::string& owner, const std::string& name) { return owner.empty() ? name : owner + "::" + name; }
+    std::string 
+    key(const std::string& owner, const std::string& name) { return owner.empty() ? name : owner + "::" + name; }
     Ty literalType(const IntegerLiteral& l, Ty expected = {}) {
         switch (l.suffix) {
         case IntegerSuffix::I32: return make(Kind::I32); case IntegerSuffix::U32: return make(Kind::U32);
@@ -147,6 +152,8 @@ class Checker {
         require(owner->kind == Kind::Struct, p.span, "invalid associated constant owner");
         return key(owner->name, p.segments[1].name);
     }
+
+    // 常量求值
     std::pair<Ty, std::uint64_t> constantExpr(const Expr* e, Ty expected = {}) {
         require(e != nullptr, {}, "missing constant expression");
         if (auto l = std::get_if<IntegerLiteral>(&e->data)) return {literalType(*l, expected), magnitude(*l)};
@@ -176,7 +183,9 @@ class Checker {
         c.value = value.second; c.state = 2; self = previous;
         return {c.type, c.value};
     }
-    bool trait(Ty t, DeriveTrait tr, std::set<std::string>& visiting) {
+
+    // 递归检查类型是否支持指定的 Copy、Clone、PartialEq 或 Eq。
+    bool trait(Ty t, DeriveTrait tr, std::set<std::string>& visiting) {     
         if (scalar(t) || t->kind == Kind::Unit || t->kind == Kind::Never) return true;
         if (t->kind == Kind::Ref) {
             if (tr == DeriveTrait::Copy || tr == DeriveTrait::Clone) return !t->mut;
@@ -193,6 +202,7 @@ class Checker {
         visiting.erase(token); return true;
     }
     bool trait(Ty t, DeriveTrait tr) { std::set<std::string> visiting; return trait(t, tr, visiting); }
+    // 检查结构体按值包含关系是否存在环。
     void layout(Ty t, std::set<std::string>& stack, std::set<std::string>& done, SourceSpan span) {
         if (t->kind == Kind::Array) { layout(t->element, stack, done, span); return; }
         if (t->kind != Kind::Struct || done.count(t->name)) return;
@@ -200,9 +210,11 @@ class Checker {
         for (auto& f : structs.at(t->name).fields) layout(f.second, stack, done, span);
         stack.erase(t->name); done.insert(t->name);
     }
+
+
     void addItems(const std::vector<ItemPtr>& items, const std::string& owner = {}) {
         for (auto& i : items) {
-            if (auto s = std::get_if<StructDecl>(&i->data)) {
+            if (auto s = std::get_if<StructDecl>(&i->data)) { // 结构体身份登记
                 require(owner.empty(), i->span, "nested struct");
                 const std::set<std::string> protectedNames{"i32","u32","isize","usize","bool","Box","Vec","Copy","Clone","PartialEq","Eq"};
                 require(!protectedNames.count(s->name), s->nameSpan, "protected type name");
@@ -211,13 +223,13 @@ class Checker {
             }
         }
         for (auto& i : items) {
-            if (auto f = std::get_if<FunctionDecl>(&i->data)) {
+            if (auto f = std::get_if<FunctionDecl>(&i->data)) { // 函数登记并检查入口
                 require(!owner.empty() || (f->name != "get_i32" && f->name != "print_i32" && f->name != "println_i32"), f->nameSpan, "protected builtin value name");
                 auto name = key(owner, f->name);
                 require(!functions.count(name) && !constants.count(name), f->nameSpan, "duplicate value " + name);
                 require(!owner.empty() || !f->receiver, f->nameSpan, "top-level function cannot have a receiver");
                 functions.emplace(name, Function{f, owner, {}, {}, {}});
-            } else if (auto c = std::get_if<ConstDecl>(&i->data)) {
+            } else if (auto c = std::get_if<ConstDecl>(&i->data)) { // 常量登记
                 require(!owner.empty() || (c->name != "get_i32" && c->name != "print_i32" && c->name != "println_i32"), c->nameSpan, "protected builtin value name");
                 auto name = key(owner, c->name);
                 require(!functions.count(name) && !constants.count(name), c->nameSpan, "duplicate value " + name);
@@ -225,15 +237,15 @@ class Checker {
             }
         }
     }
-    void declarations() {
+    void declarations() {   // 声明收集
         addItems(program.items);
         for (auto& i : program.items) if (auto impl = std::get_if<ImplDecl>(&i->data)) {
             self.clear(); auto target = type(impl->target.get());
             require(target->kind == Kind::Struct, i->span, "impl target must be a user struct");
-            addItems(impl->items, target->name);
+            addItems(impl->items, target->name);    // 结构体身份登记，常量与函数登记并检查入口
         }
-        for (auto& c : constants) evalConstant(c.second);
-        for (auto& entry : structs) {
+        for (auto& c : constants) evalConstant(c.second);   // 常量求值
+        for (auto& entry : structs) {   // 结构体字段
             self = entry.first; auto& s = entry.second;
             for (auto& f : s.decl->fields) {
                 require(!s.fields.count(f.name), f.nameSpan, "duplicate field");
@@ -244,13 +256,13 @@ class Checker {
             require(!s.derives.count(DeriveTrait::Copy) || s.derives.count(DeriveTrait::Clone), s.decl->nameSpan, "Copy requires explicit Clone");
             require(!s.derives.count(DeriveTrait::Eq) || s.derives.count(DeriveTrait::PartialEq), s.decl->nameSpan, "Eq requires explicit PartialEq");
         }
-        std::set<std::string> stack, done;
+        std::set<std::string> stack, done;      // 全局约束：有限大小与能力
         for (auto& s : structs) {
             auto ty = make(Kind::Struct, {}, false, 0, s.first);
             layout(ty, stack, done, s.second.decl->nameSpan);
             for (auto tr : s.second.derives) require(trait(ty, tr), s.second.decl->nameSpan, "field does not support requested derive");
         }
-        for (auto& entry : functions) {
+        for (auto& entry : functions) {     // 函数签名
             auto& f = entry.second; self = f.owner;
             std::set<std::string> names;
             if (f.decl->receiver) {
@@ -270,7 +282,10 @@ class Checker {
         auto& main = functions.at("main");
         require(main.params.empty() && !main.decl->hasLifetimeParameters && same(main.result, unit), main.decl->nameSpan, "main must have no parameters or generics and return unit");
     }
-    Value deref(Value v, SourceSpan span) {
+
+    // 以下为函数体检查
+    // 检查运算符两侧或汇合的类型是否合法，以及 place
+    Value deref(Value v, SourceSpan span) {     // 执行一步语义解引用
         require(indirect(v.type), span, "type cannot be dereferenced");
         if (v.type->kind == Kind::Ref) {
             v.restricted = v.restricted || !v.type->mut;
@@ -280,20 +295,20 @@ class Checker {
         }
         v.type = v.type->element; v.place = true; return v;
     }
-    void mutableAccess(const Value& v, SourceSpan span) {
+    void mutableAccess(const Value& v, SourceSpan span) {   // 要求 v.place 可写且路径未受限
         require((!v.place || v.mutablePlace) && !v.restricted, span, "mutable access requires a mutable place");
     }
-    Ty lub(Ty a, Ty b, SourceSpan span) {
+    Ty lub(Ty a, Ty b, SourceSpan span) {   // 计算汇合结果类型
         if (!a || a->kind == Kind::Never) return b;
         if (b->kind == Kind::Never || coercible(b, a)) return a;
         if (coercible(a, b)) return b;
         fail(span, "incompatible result types");
     }
-    Ty arithmeticType(Ty t) {
+    Ty arithmeticType(Ty t) {   // 去除标量的共享应用
         if (t->kind == Kind::Ref && !t->mut && scalar(t->element)) return t->element;
         return t;
     }
-    Ty binary(BinaryOp op, Ty left, Ty right, SourceSpan span) {
+    Ty binary(BinaryOp op, Ty left, Ty right, SourceSpan span) {    // 检查二元运算合法性并返回结果类型
         if (op == BinaryOp::LogicalAnd || op == BinaryOp::LogicalOr) {
             require(same(left, boolean) && same(right, boolean), span, "logical operands must be bool"); return boolean;
         }
@@ -314,16 +329,20 @@ class Checker {
         require(same(left, right) && (integer(left) || (bit && same(left, boolean))), span, "invalid binary operand types");
         return left;
     }
+
+    // 检查调用以及点方法
+    // 检查函数的实参数量与类型是否正确。默认把已有接收者放在形参列表最前面，以支持 S::method(receiver, ...)
     Value callFunction(Function& f, const std::vector<ExprPtr>& args, SourceSpan span, bool explicitReceiver = true) {
         std::vector<Ty> params;
         if (explicitReceiver && f.receiver) params.push_back(f.receiver);
         params.insert(params.end(), f.params.begin(), f.params.end());
         require(args.size() == params.size(), span, "wrong argument count");
-        for (std::size_t i = 0; i < args.size(); ++i) expr(args[i].get(), params[i]);
-        return {f.result};
+        bool diverges = false;
+        for (std::size_t i = 0; i < args.size(); ++i) diverges |= expr(args[i].get(), params[i]).diverges;
+        return {f.result, false, true, false, diverges};
     }
     struct Builtin { Ty receiver; std::vector<Ty> params; Ty result; };
-    std::optional<Builtin> builtin(Ty owner, const std::string& name) {
+    std::optional<Builtin> builtin(Ty owner, const std::string& name) { // 查询 owner 的 name 内置方法
         if (name == "clone" && trait(owner, DeriveTrait::Clone)) return Builtin{make(Kind::Ref, owner), {}, owner};
         if (owner->kind == Kind::Array && name == "len") return Builtin{make(Kind::Ref, owner), {}, usize};
         if (owner->kind == Kind::Vec) {
@@ -334,7 +353,7 @@ class Checker {
         }
         return {};
     }
-    Value call(const CallExpr& c, SourceSpan span) {
+    Value call(const CallExpr& c, SourceSpan span) {    //检查路径形式的调用
         auto p = c.callee ? std::get_if<PathExpr>(&c.callee->data) : nullptr;
         require(p != nullptr, span, "callee is not a function path");
         auto& path = p->path;
@@ -346,8 +365,8 @@ class Checker {
             if (last.name == "get_i32" || last.name == "print_i32" || last.name == "println_i32") {
                 bool get = last.name == "get_i32";
                 require(c.arguments.size() == (get ? 0u : 1u), span, "wrong builtin argument count");
-                if (!get) expr(c.arguments[0].get(), make(Kind::I32));
-                return {get ? make(Kind::I32) : unit};
+                bool diverges = !get && expr(c.arguments[0].get(), make(Kind::I32)).diverges;
+                return {get ? make(Kind::I32) : unit, false, true, false, diverges};
             }
             auto f = functions.find(last.name);
             require(f != functions.end(), span, "unknown function " + last.name);
@@ -356,8 +375,8 @@ class Checker {
         auto owner = segmentType(path.segments[0]);
         if ((owner->kind == Kind::Box || owner->kind == Kind::Vec) && last.name == "new") {
             require(c.arguments.size() == (owner->kind == Kind::Box ? 1u : 0u), span, "wrong constructor argument count");
-            if (owner->kind == Kind::Box) expr(c.arguments[0].get(), owner->element);
-            return {owner};
+            bool diverges = owner->kind == Kind::Box && expr(c.arguments[0].get(), owner->element).diverges;
+            return {owner, false, true, false, diverges};
         }
         if (owner->kind == Kind::Struct) {
             auto f = functions.find(key(owner->name, last.name));
@@ -366,13 +385,14 @@ class Checker {
         auto b = builtin(owner, last.name);
         require(b.has_value(), span, "unknown associated function");
         require(c.arguments.size() == b->params.size() + 1, span, "wrong argument count");
-        expr(c.arguments[0].get(), b->receiver);
-        for (std::size_t i = 0; i < b->params.size(); ++i) expr(c.arguments[i + 1].get(), b->params[i]);
-        return {b->result};
+        bool diverges = expr(c.arguments[0].get(), b->receiver).diverges;
+        for (std::size_t i = 0; i < b->params.size(); ++i) diverges |= expr(c.arguments[i + 1].get(), b->params[i]).diverges;
+        return {b->result, false, true, false, diverges};
     }
-    Value method(const MethodCallExpr& m, SourceSpan span) {
+    Value method(const MethodCallExpr& m, const Expr* expression, SourceSpan span) {    // 检查点方法调用
         require(m.method.typeArguments.empty(), m.method.span, "method has no type parameters");
         Value receiver = expr(m.receiver.get());
+        unsigned depth = 0;
         for (;;) {
             auto owner = receiver.type;
             std::vector<Ty> candidates{owner, make(Kind::Ref, owner), make(Kind::Ref, owner, true)};
@@ -392,27 +412,45 @@ class Checker {
                 if (index == 2) mutableAccess(receiver, span);
                 if (index == 0 && candidate->kind == Kind::Ref && candidate->mut)
                     require(!receiver.restricted, span, "mutable receiver crosses restricted access");
-                if (chosen) return callFunction(*chosen, m.arguments, span, false);
+                if (chosen) {
+                    auto& resolution = info.expressions[expression];
+                    resolution.method = key(chosen->owner, chosen->decl->name);
+                    resolution.receiverDereferences = depth;
+                    resolution.receiverBorrow = static_cast<unsigned>(index);
+                    auto result = callFunction(*chosen, m.arguments, span, false);
+                    result.diverges |= receiver.diverges;
+                    return result;
+                }
                 require(m.arguments.size() == b->params.size(), span, "wrong method argument count");
-                for (std::size_t i = 0; i < m.arguments.size(); ++i) expr(m.arguments[i].get(), b->params[i]);
-                return {b->result};
+                auto& resolution = info.expressions[expression];
+                resolution.receiverDereferences = depth;
+                resolution.receiverBorrow = static_cast<unsigned>(index);
+                bool diverges = receiver.diverges;
+                for (std::size_t i = 0; i < m.arguments.size(); ++i) diverges |= expr(m.arguments[i].get(), b->params[i]).diverges;
+                return {b->result, false, true, false, diverges};
             }
             if (!indirect(receiver.type)) break;
             receiver = deref(receiver, span);
+            ++depth;
         }
         fail(span, "no matching method " + m.method.name);
     }
-    Value expr(const Expr* e, Ty expected = {}) {
+    Value expr(const Expr* e, Ty expected = {}) {    // 表达式统一检查入库
         require(e != nullptr, {}, "missing AST expression");
         Value result = rawExpr(e, expected);
+        result.diverges |= result.type->kind == Kind::Never;
         if (expected) {
             match(result.type, expected, e->span);
             if (expected->kind == Kind::Ref && expected->mut && result.type->kind != Kind::Never)
                 require(!result.restricted, e->span, "mutable reborrow crosses shared or immutable vector access");
         }
+        auto& resolved = info.expressions[e];
+        resolved.type = result.type;
+        resolved.expected = expected;
+        resolved.place = result.place;
         return result;
     }
-    Value rawExpr(const Expr* e, Ty expected) {
+    Value rawExpr(const Expr* e, Ty expected) {     // 各类表达式检查
         const auto& data = e->data;
         if (auto l = std::get_if<IntegerLiteral>(&data)) return {literalType(*l, expected)};
         if (std::holds_alternative<BoolLiteral>(data)) return {boolean};
@@ -422,6 +460,7 @@ class Checker {
             if (p->path.segments.size() == 1) if (auto v = local(name)) return *v;
             auto c = constants.find(name);
             require(c != constants.end(), e->span, "unknown value " + name);
+            info.expressions[e].symbol = name;
             return {evalConstant(c->second).first};
         }
         if (auto u = std::get_if<UnaryExpr>(&data)) {
@@ -429,25 +468,29 @@ class Checker {
             if (u->op == UnaryOp::Dereference) return deref(v, e->span);
             auto t = arithmeticType(v.type);
             require(u->op == UnaryOp::Negate ? signedInteger(t) : scalar(t), e->span, "invalid unary operand");
-            return {t};
+            return {t, false, true, false, v.diverges};
         }
         if (auto b = std::get_if<BorrowExpr>(&data)) {
             Value v = expr(b->operand.get());
             if (b->isMutable) mutableAccess(v, e->span);
-            return {make(Kind::Ref, v.type, b->isMutable)};
+            return {make(Kind::Ref, v.type, b->isMutable), false, true, false, v.diverges};
         }
         if (auto b = std::get_if<BinaryExpr>(&data)) {
             auto l = expr(b->left.get()), r = expr(b->right.get());
-            return {binary(b->op, l.type, r.type, e->span)};
+            const bool lazy = b->op == BinaryOp::LogicalAnd || b->op == BinaryOp::LogicalOr;
+            return {binary(b->op, l.type, r.type, e->span), false, true, false,
+                    l.diverges || (!lazy && r.diverges)};
         }
         if (auto a = std::get_if<AssignmentExpr>(&data)) {
             auto target = expr(a->target.get());
             require(target.place, e->span, "assignment target is not a place"); mutableAccess(target, e->span);
-            if (a->op == AssignmentOp::Assign) expr(a->value.get(), target.type);
+            bool diverges = target.diverges;
+            if (a->op == AssignmentOp::Assign) diverges |= expr(a->value.get(), target.type).diverges;
             else {
                 require(scalar(target.type), e->span, "compound assignment target must be scalar");
                 bool shift = a->op == AssignmentOp::ShiftLeft || a->op == AssignmentOp::ShiftRight;
                 auto rhs = expr(a->value.get(), !shift && std::holds_alternative<IntegerLiteral>(a->value->data) ? target.type : Ty{});
+                diverges |= rhs.diverges;
                 BinaryOp op = BinaryOp::Add;
                 switch (a->op) {
                 case AssignmentOp::Add: op = BinaryOp::Add; break; case AssignmentOp::Subtract: op = BinaryOp::Subtract; break;
@@ -459,38 +502,40 @@ class Checker {
                 }
                 binary(op, target.type, rhs.type, e->span);
             }
-            return {unit};
+            return {unit, false, true, false, diverges};
         }
         if (auto c = std::get_if<CastExpr>(&data)) {
             auto source = expr(c->operand.get()); auto target = type(c->target.get());
-            require(scalar(source.type) && integer(target), e->span, "unsupported cast"); return {target};
+            require(scalar(source.type) && integer(target), e->span, "unsupported cast"); return {target, false, true, false, source.diverges};
         }
         if (auto a = std::get_if<ArrayExpr>(&data)) {
             Ty element = expected && expected->kind == Kind::Array ? expected->element : Ty{};
-            Ty inferred;
+            Ty inferred; bool diverges = false;
             for (auto& item : a->elements) {
                 auto v = expr(item.get(), element); inferred = lub(inferred, v.type, item->span);
+                diverges |= v.diverges;
             }
-            return {make(Kind::Array, element ? element : (inferred ? inferred : never), false, a->elements.size())};
+            return {make(Kind::Array, element ? element : (inferred ? inferred : never), false, a->elements.size()), false, true, false, diverges};
         }
         if (auto a = std::get_if<RepeatArrayExpr>(&data)) {
             auto count = constantExpr(a->count.get(), usize); match(count.first, usize, e->span);
             auto element = expr(a->element.get(), expected && expected->kind == Kind::Array ? expected->element : Ty{});
             require(count.second <= 1 || trait(element.type, DeriveTrait::Copy), e->span, "array repetition requires Copy");
-            return {make(Kind::Array, element.type, false, count.second)};
+            return {make(Kind::Array, element.type, false, count.second), false, true, false, element.diverges};
         }
         if (auto s = std::get_if<StructExpr>(&data)) {
             auto t = pathType(s->path); require(t->kind == Kind::Struct, e->span, "struct expression requires a struct");
             auto& fields = structs.at(t->name).fields; std::set<std::string> initialized;
+            bool diverges = false;
             for (auto& f : s->fields) {
                 require(initialized.insert(f.name).second, f.nameSpan, "duplicate initializer field");
                 auto field = fields.find(f.name); require(field != fields.end(), f.nameSpan, "unknown initializer field");
-                expr(f.value.get(), field->second);
+                diverges |= expr(f.value.get(), field->second).diverges;
             }
-            require(initialized.size() == fields.size(), e->span, "missing initializer field"); return {t};
+            require(initialized.size() == fields.size(), e->span, "missing initializer field"); return {t, false, true, false, diverges};
         }
         if (auto c = std::get_if<CallExpr>(&data)) return call(*c, e->span);
-        if (auto m = std::get_if<MethodCallExpr>(&data)) return method(*m, e->span);
+        if (auto m = std::get_if<MethodCallExpr>(&data)) return method(*m, e, e->span);
         if (auto f = std::get_if<FieldExpr>(&data)) {
             auto base = expr(f->base.get());
             while (indirect(base.type)) base = deref(base, e->span);
@@ -501,7 +546,7 @@ class Checker {
             base.type = found->second; base.place = true; return base;
         }
         if (auto i = std::get_if<IndexExpr>(&data)) {
-            auto base = expr(i->base.get()); expr(i->index.get(), usize);
+            auto base = expr(i->base.get()); base.diverges |= expr(i->index.get(), usize).diverges;
             while (indirect(base.type)) base = deref(base, e->span);
             require(base.type->kind == Kind::Array || base.type->kind == Kind::Vec, e->span, "value is not indexable");
             base.mutablePlace = (!base.place || base.mutablePlace) && !base.restricted;
@@ -514,31 +559,39 @@ class Checker {
                 if (auto l = std::get_if<LetStmt>(&s->data)) {
                     Ty annotation = l->annotation ? type(l->annotation.get()) : Ty{};
                     auto v = expr(l->initializer.get(), annotation);
-                    if (v.type->kind == Kind::Never) diverges = true;
+                    info.locals[l] = annotation ? annotation : v.type;
+                    diverges |= v.diverges;
                     scopes.back()[l->binding.name] = {annotation ? annotation : v.type, true, l->binding.isMutable, false};
                 } else if (auto x = std::get_if<ExprStmt>(&s->data)) {
                     auto v = expr(x->expression.get(), x->hasSemicolon ? Ty{} : unit);
-                    if (v.type->kind == Kind::Never) diverges = true;
+                    diverges |= v.diverges;
                 }
             }
-            Ty tail = b->tail ? expr(b->tail.get(), expected).type : unit;
-            scopes.pop_back(); return {diverges ? never : tail};
+            Value tail = b->tail ? expr(b->tail.get(), expected) : Value{diverges ? never : unit};
+            scopes.pop_back();
+            tail.diverges |= diverges;
+            return {tail.type, false, true, false, tail.diverges};
         }
         if (auto i = std::get_if<IfExpr>(&data)) {
             auto cond = expr(i->condition.get(), boolean);
             auto yes = expr(i->thenBranch.get(), i->elseBranch ? expected : unit);
-            if (!i->elseBranch) return {cond.type->kind == Kind::Never ? never : unit};
+            if (!i->elseBranch) return {unit, false, true, false, cond.diverges};
             auto no = expr(i->elseBranch.get(), expected);
-            return {cond.type->kind == Kind::Never ? never : lub(yes.type, no.type, e->span)};
+            return {lub(yes.type, no.type, e->span), false, true, false,
+                    cond.diverges || (yes.diverges && no.diverges)};
         }
         if (auto l = std::get_if<LoopExpr>(&data)) {
             loops.push_back({false, expected, never});
             expr(l->body.get(), unit);
-            Ty result = loops.back().result; loops.pop_back(); return {result};
+            auto loop = loops.back(); loops.pop_back();
+            return {loop.result, false, true, false,
+                    !loop.hasBreak || loop.allBreakOperandsDiverge};
         }
         if (auto w = std::get_if<WhileExpr>(&data)) {
-            auto saved = std::move(loops); loops.clear(); expr(w->condition.get(), boolean); loops = std::move(saved);
-            loops.push_back({true, unit, unit}); expr(w->body.get(), unit); loops.pop_back(); return {unit};
+            auto saved = std::move(loops); loops.clear();
+            auto condition = expr(w->condition.get(), boolean); loops = std::move(saved);
+            loops.push_back({true, unit, unit}); expr(w->body.get(), unit); loops.pop_back();
+            return {unit, false, true, false, condition.diverges};
         }
         if (auto r = std::get_if<ReturnExpr>(&data)) {
             require(returnType != nullptr, e->span, "return outside a function");
@@ -550,9 +603,12 @@ class Checker {
             const auto index = loops.size() - 1;
             require(!loops[index].isWhile || !b->value, e->span, "while cannot accept a break value");
             Ty expectedBreak = loops[index].expected;
-            auto v = b->value ? expr(b->value.get(), expectedBreak).type : unit;
-            if (expectedBreak) match(v, expectedBreak, e->span);
-            loops[index].result = lub(loops[index].result, v, e->span); return {never};
+            auto operand = b->value ? expr(b->value.get(), expectedBreak) : Value{unit};
+            if (expectedBreak) match(operand.type, expectedBreak, e->span);
+            loops[index].result = lub(loops[index].result, operand.type, e->span);
+            loops[index].hasBreak = true;
+            loops[index].allBreakOperandsDiverge &= operand.diverges;
+            return {never};
         }
         if (std::holds_alternative<ContinueExpr>(data)) {
             require(!loops.empty(), e->span, "continue outside a loop"); return {never};
@@ -560,9 +616,23 @@ class Checker {
         fail(e->span, "unsupported expression");
     }
 public:
-    explicit Checker(const Program& p) : program(p) {}
+    explicit Checker(const Program& p, SemanticInfo& i) : program(p), info(i) {}
     void run() {
         declarations();
+
+        for (auto& entry : functions) {
+            auto& f = entry.second;
+            info.functions[entry.first] = {f.decl, f.owner, f.params, f.receiver, f.result};
+        }
+        for (auto& entry : structs) {
+            auto& s = entry.second;
+            auto& out = info.structures[entry.first];
+            out.declaration = s.decl;
+            for (auto& field : s.decl->fields) out.fields.emplace_back(field.name, s.fields.at(field.name));
+        }
+        for (auto& entry : constants) info.constants[entry.first] = {entry.second.type, entry.second.value};
+        
+        // 函数体检查
         for (auto& entry : functions) {
             auto& f = entry.second; self = f.owner; returnType = f.result;
             scopes.clear(); scopes.emplace_back(); loops.clear();
@@ -580,7 +650,7 @@ public:
 
 SemanticResult checkProgram(const Program& program) {
     SemanticResult result;
-    try { Checker(program).run(); }
+    try { Checker(program, result.info).run(); }
     catch (const Failure& f) { result.diagnostics.push_back({DiagnosticPhase::Semantic, f.span, f.what()}); }
     return result;
 }
