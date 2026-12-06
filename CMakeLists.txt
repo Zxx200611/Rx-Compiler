@@ -1,12 +1,16 @@
 cmake_minimum_required(VERSION 3.15)
 project(RxCompiler LANGUAGES CXX)
 
-set(ANTLR_BUILD_CPP_TESTS OFF CACHE BOOL "" FORCE)
-set(ANTLR_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(ANTLR_BUILD_STATIC ON CACHE BOOL "" FORCE)
-set(WITH_DEMO OFF CACHE BOOL "" FORCE)
-add_subdirectory(tools/antlr4-cpp-runtime-4.13.2
-                 "${CMAKE_CURRENT_BINARY_DIR}/antlr4-runtime")
+# RxOJ provides this version. Local builds can use the vendored source offline.
+find_package(antlr4-runtime 4.13.2 EXACT CONFIG QUIET)
+if(NOT TARGET antlr4_static)
+    set(ANTLR_BUILD_CPP_TESTS OFF CACHE BOOL "" FORCE)
+    set(ANTLR_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ANTLR_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    set(WITH_DEMO OFF CACHE BOOL "" FORCE)
+    add_subdirectory(tools/antlr4-cpp-runtime-4.13.2
+                     "${CMAKE_CURRENT_BINARY_DIR}/antlr4-runtime")
+endif()
 
 # These sources are generated from grammar/{Lexer,Parser}.g4 with ANTLR 4.13.2.
 # Keeping them in Git makes the judge build independent of Java and network access.

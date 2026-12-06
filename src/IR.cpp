@@ -14,7 +14,7 @@ using Ty = ResolvedTy;
 using K = TypeKind;
 
 struct Value { Ty type; std::string value, place; };
-struct LoopTarget { std::string next, done, result; Ty type; };
+struct LoopTarget { std::string next, done, result; Ty type; bool hasExit = false; };
 
 class Generator {
     const SemanticInfo& sem;
@@ -76,7 +76,8 @@ class Generator {
     void store(Ty t, const std::string& v, const std::string& p) { emit("store " + ir(t) + " " + v + ", ptr " + p); }
     Value value(Ty t, const std::string& v) { return {t, v, {}}; }
     Value address(Ty t, const std::string& p) { return {t, {}, p}; }
-    std::string read(Value v) { return v.place.empty() ? v.value : load(v.type, v.place); }
+    std::string
+    read(Value v) { return v.place.empty() ? v.value : load(v.type, v.place); }
     std::string place(Value v) { if (!v.place.empty()) return v.place; auto p = slot(v.type); store(v.type, v.value, p); return p; }
     std::string fieldPtr(Ty owner, const std::string& base, const std::string& field) {
         auto& fields = sem.structures.at(owner->name).fields;
@@ -298,7 +299,7 @@ class Generator {
         }
         if (name == "new" && owner->kind == K::Box) {
             auto n = size(owner->element), p = id(); emit(p + " = call ptr @malloc(i32 " + n + ")");
-            store(owner->element, read(args[0]), p); return value(output, p);
+            store(owner->element, coerced(args[0], owner->element), p); return value(output, p);
         }
         if (name == "new" && owner->kind == K::Vec) return value(output, "zeroinitializer");
         if (name == "clone") return value(output, clone(owner, load(owner, read(args[0]))));
@@ -345,6 +346,7 @@ class Generator {
     }
     Value expression(const Expr* e) {
         Ty t = ty(e);
+        if (closed) return value(t, "poison");
         const auto& d = e->data;
         if (auto n = std::get_if<IntegerLiteral>(&d)) {
             std::uint64_t v = 0;
@@ -374,6 +376,7 @@ class Generator {
         if (auto b = std::get_if<BorrowExpr>(&d)) return value(t, place(expression(b->operand.get())));
         if (auto b = std::get_if<BinaryExpr>(&d)) {
             auto lhs = expression(b->left.get());
+            if (closed) return value(t, "poison");
             lhs = value(lhs.type, read(lhs));
             if (b->op == BinaryOp::LogicalAnd || b->op == BinaryOp::LogicalOr) {
                 auto destination = slot(t), rhs = label("logic.rhs"), done = label("logic.done");
@@ -388,15 +391,13 @@ class Generator {
         }
         if (auto a = std::get_if<AssignmentExpr>(&d)) {
             auto rhs = expression(a->value.get());
-            // Assignment evaluates its right operand before finding the destination.
-            // Capture a normal right value now, since the destination may have effects.
-            if (a->op == AssignmentOp::Assign)
-                rhs = value(rhs.type, read(rhs));
+            // Capture the right operand before computing a potentially effectful destination.
+            rhs = value(rhs.type, read(rhs));
+            std::string v;
+            if (a->op == AssignmentOp::Assign) v = coerced(rhs, ty(a->target.get()));
             auto target = expression(a->target.get());
-            std::string old;
-            if (a->op != AssignmentOp::Assign) old = read(target);
-            std::string v = coerced(rhs, target.type);
             if (a->op != AssignmentOp::Assign) {
+                auto old = read(target);
                 BinaryOp op = BinaryOp::Add;
                 switch (a->op) {
                 case AssignmentOp::Add: op = BinaryOp::Add; break; case AssignmentOp::Subtract: op = BinaryOp::Subtract; break;
@@ -474,6 +475,7 @@ class Generator {
             for (auto& a : c->arguments) {
                 auto x = expression(a.get()); args.push_back(value(x.type, read(x)));
             }
+            if (closed) return value(t, "poison");
             if (sem.functions.count(name)) return invoke(name, args);
             Ty owner = t;
             if (p->path.segments.size() == 2 && p->path.segments.back().name != "new") {
@@ -495,6 +497,7 @@ class Generator {
             for (auto& a : m->arguments) {
                 auto x = expression(a.get()); args.push_back(value(x.type, read(x)));
             }
+            if (closed) return value(t, "poison");
             if (!info.method.empty()) return invoke(info.method, args);
             owner = receiver.type->element;
             return builtin(m->method.name, owner, args, t);
@@ -513,7 +516,7 @@ class Generator {
                 } else if (auto s = std::get_if<ExprStmt>(&statement->data)) expression(s->expression.get());
             }
             Value tail = closed ? value(t, "poison") : b->tail ? expression(b->tail.get()) : value(t, "0");
-            scopes.pop_back(); return tail;
+            scopes.pop_back(); return value(t, read(tail));
         }
         if (auto i = std::get_if<IfExpr>(&d)) {
             auto condition = expression(i->condition.get());
@@ -527,19 +530,23 @@ class Generator {
             block(no); Value elseValue = i->elseBranch ? expression(i->elseBranch.get()) : value(t, "0");
             bool elseReaches = !closed;
             if (elseReaches) { store(t, coerced(elseValue, t), destination); branch(done); }
+            if (!thenReaches && !elseReaches) return value(t, "poison");
             block(done); return address(t, destination);
         }
         if (auto l = std::get_if<LoopExpr>(&d)) {
             auto head = label("loop.head"), done = label("loop.done");
             auto destination = slot(t); loops.push_back({head, done, destination, t});
             branch(head); block(head); expression(l->body.get()); if (!closed) branch(head);
-            loops.pop_back(); block(done); return address(t, destination);
+            bool hasExit = loops.back().hasExit;
+            loops.pop_back();
+            if (!hasExit) return value(t, "poison");
+            block(done); return address(t, destination);
         }
         if (auto w = std::get_if<WhileExpr>(&d)) {
             auto head = label("while.head"), run = label("while.body"), done = label("while.done");
             branch(head); block(head); auto condition = expression(w->condition.get());
-            if (!closed) conditional(read(condition), run, done);
-            else { block(label("while.unreachable")); branch(run); }
+            if (closed) return value(t, "poison");
+            conditional(read(condition), run, done);
             loops.push_back({head, done, {}, t}); block(run); expression(w->body.get());
             if (!closed) branch(head); loops.pop_back(); block(done); return value(t, "0");
         }
@@ -553,6 +560,7 @@ class Generator {
             auto x = b->value ? expression(b->value.get()) : value(target.type, "0");
             if (!closed) {
                 if (!target.result.empty()) store(target.type, coerced(x, target.type), target.result);
+                loops.back().hasExit = true;
                 branch(target.done);
             }
             return value(t, "poison");

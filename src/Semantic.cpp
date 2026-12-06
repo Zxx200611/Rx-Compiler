@@ -238,11 +238,11 @@ class Checker {
         }
     }
     void declarations() {   // 声明收集
-        addItems(program.items);
+        addItems(program.items); // 结构体身份登记，常量与函数登记并检查入口
         for (auto& i : program.items) if (auto impl = std::get_if<ImplDecl>(&i->data)) {
             self.clear(); auto target = type(impl->target.get());
             require(target->kind == Kind::Struct, i->span, "impl target must be a user struct");
-            addItems(impl->items, target->name);    // 结构体身份登记，常量与函数登记并检查入口
+            addItems(impl->items, target->name);
         }
         for (auto& c : constants) evalConstant(c.second);   // 常量求值
         for (auto& entry : structs) {   // 结构体字段

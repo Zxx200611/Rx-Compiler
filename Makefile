@@ -6,8 +6,8 @@ PYTHON ?= python3
 VERBOSE ?= false
 # Directory paths below tests, joined with ':'; separate selections with ','.
 FILTER ?=
-# Optional single stage: semantic, ir, codegen, or optimization.
-STAGE ?=
+# Default to semantic checking; override with STAGE=ir, codegen, or optimization.
+STAGE ?= semantic
 CLANG ?= clang-22
 COMPILE_TIMEOUT ?= 30
 RUN_TIMEOUT ?= 10
@@ -20,6 +20,13 @@ export RX_TEST_CODEGEN = $(CODEGEN)
 export RX_TEST_RUN = $(RUN)
 export FILTER STAGE CLANG COMPILE_TIMEOUT RUN_TIMEOUT VERBOSE
 
-.PHONY: test
+.PHONY: test semantic ir
 test:
 	@$(PYTHON) scripts/test.py
+
+# Explicit alias for the compiler's semantic test suite.
+semantic:
+	@$(MAKE) test STAGE=semantic
+
+ir:
+	@$(MAKE) test STAGE=ir

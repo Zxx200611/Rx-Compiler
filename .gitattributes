@@ -1,0 +1,3 @@
+# The runner compares program output byte for byte, including line endings.
+tests/**/*.in -text -whitespace
+tests/**/*.out -text
